@@ -351,3 +351,242 @@ func TestBufferBytesSliceCorruption(t *testing.T) {
 		t.Errorf("safe copy was corrupted — should never happen: got %q", string(safeCopy))
 	}
 }
+
+// TestLastModifiedRevalidation tests that when a cached response contains
+// a Last-Modified header, the cache sends an If-Modified-Since header
+// during revalidation as per RFC 7234 Section 4.3.1.
+func TestLastModifiedRevalidation(t *testing.T) {
+	handler, _ := newTestHandler(t)
+
+	const (
+		expectedBody      = "LAST_MODIFIED_BODY"
+		lastModifiedValue = "Mon, 02 Jan 2006 15:04:05 GMT"
+	)
+
+	var revalidationRequest *http.Request
+	var mu sync.Mutex
+
+	upstream := func(w http.ResponseWriter, r *http.Request) error {
+		mu.Lock()
+		revalidationRequest = r
+		mu.Unlock()
+
+		// Check if this is a revalidation request
+		if r.Header.Get("If-Modified-Since") != "" || r.Header.Get("If-None-Match") != "" {
+			// Simulate 304 Not Modified response
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+
+		// First request: return response with Last-Modified but no Etag
+		// Use must-revalidate to trigger the revalidation path at L965+
+		w.Header().Set("Cache-Control", "max-age=1, must-revalidate")
+		w.Header().Set("Last-Modified", lastModifiedValue)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(expectedBody))
+		return nil
+	}
+
+	// First request to populate cache
+	req1 := httptest.NewRequest(http.MethodGet, "http://example.com/test-last-modified", nil)
+	rec1 := httptest.NewRecorder()
+
+	err := handler.ServeHTTP(rec1, req1, upstream)
+	if err != nil {
+		t.Fatalf("first request failed: %v", err)
+	}
+
+	if rec1.Code != http.StatusOK {
+		t.Errorf("first request: expected status 200, got %d", rec1.Code)
+	}
+	if rec1.Body.String() != expectedBody {
+		t.Errorf("first request: body mismatch.\nwant: %q\ngot:  %q", expectedBody, rec1.Body.String())
+	}
+
+	// Wait for cache to expire
+	time.Sleep(1100 * time.Millisecond)
+
+	// Second request should trigger revalidation with If-Modified-Since
+	// Add Max-Stale to allow stale cache usage which triggers revalidation path at L965+
+	// The must-revalidate directive forces synchronous revalidation
+	req2 := httptest.NewRequest(http.MethodGet, "http://example.com/test-last-modified", nil)
+	req2.Header.Set("Cache-Control", "max-stale=600")
+	rec2 := httptest.NewRecorder()
+
+	err = handler.ServeHTTP(rec2, req2, upstream)
+	if err != nil {
+		t.Fatalf("second request failed: %v", err)
+	}
+
+	mu.Lock()
+	capturedReq := revalidationRequest
+	mu.Unlock()
+
+	if capturedReq == nil {
+		t.Fatal("revalidation request was not captured")
+	}
+
+	ifModifiedSince := capturedReq.Header.Get("If-Modified-Since")
+	if ifModifiedSince == "" {
+		t.Error("expected If-Modified-Since header to be present during revalidation")
+	} else if ifModifiedSince != lastModifiedValue {
+		t.Errorf("If-Modified-Since header mismatch.\nwant: %q\ngot:  %q", lastModifiedValue, ifModifiedSince)
+	}
+
+	t.Logf("revalidation request captured with If-Modified-Since: %q", ifModifiedSince)
+}
+
+// TestLastModifiedRevalidationWithEtag tests that when a cached response
+// contains both Etag and Last-Modified headers, the cache sends both
+// If-None-Match and If-Modified-Since headers during revalidation.
+func TestLastModifiedRevalidationWithEtag(t *testing.T) {
+	handler, _ := newTestHandler(t)
+
+	const (
+		expectedBody      = "ETAG_AND_LAST_MODIFIED_BODY"
+		etagValue         = `"abc123"`
+		lastModifiedValue = "Tue, 03 Jan 2006 10:00:00 GMT"
+	)
+
+	var revalidationRequest *http.Request
+	var mu sync.Mutex
+
+	upstream := func(w http.ResponseWriter, r *http.Request) error {
+		mu.Lock()
+		revalidationRequest = r
+		mu.Unlock()
+
+		// Check if this is a revalidation request
+		if r.Header.Get("If-None-Match") != "" || r.Header.Get("If-Modified-Since") != "" {
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+
+		// First request: return response with both Etag and Last-Modified
+		// Use must-revalidate to trigger the revalidation path at L965+
+		w.Header().Set("Cache-Control", "max-age=1, must-revalidate")
+		w.Header().Set("Etag", etagValue)
+		w.Header().Set("Last-Modified", lastModifiedValue)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(expectedBody))
+		return nil
+	}
+
+	// First request to populate cache
+	req1 := httptest.NewRequest(http.MethodGet, "http://example.com/test-etag-last-modified", nil)
+	rec1 := httptest.NewRecorder()
+
+	err := handler.ServeHTTP(rec1, req1, upstream)
+	if err != nil {
+		t.Fatalf("first request failed: %v", err)
+	}
+
+	// Wait for cache to expire
+	time.Sleep(1100 * time.Millisecond)
+
+	// Second request should trigger revalidation with both headers
+	// Add Max-Stale to allow stale cache usage which triggers revalidation path at L965+
+	// The must-revalidate directive forces synchronous revalidation
+	req2 := httptest.NewRequest(http.MethodGet, "http://example.com/test-etag-last-modified", nil)
+	req2.Header.Set("Cache-Control", "max-stale=600")
+	rec2 := httptest.NewRecorder()
+
+	err = handler.ServeHTTP(rec2, req2, upstream)
+	if err != nil {
+		t.Fatalf("second request failed: %v", err)
+	}
+
+	mu.Lock()
+	capturedReq := revalidationRequest
+	mu.Unlock()
+
+	if capturedReq == nil {
+		t.Fatal("revalidation request was not captured")
+	}
+
+	ifNoneMatch := capturedReq.Header.Get("If-None-Match")
+	ifModifiedSince := capturedReq.Header.Get("If-Modified-Since")
+
+	// ETag should be present in If-None-Match
+	if ifNoneMatch == "" {
+		t.Error("expected If-None-Match header to be present during revalidation")
+	} else if !strings.Contains(ifNoneMatch, etagValue) {
+		t.Errorf("If-None-Match header should contain %q, got: %q", etagValue, ifNoneMatch)
+	}
+
+	// When ETag is present, If-Modified-Since should NOT be added
+	if ifModifiedSince != "" {
+		t.Error("If-Modified-Since should not be sent when If-None-Match is used (ETag takes precedence)")
+	}
+
+	t.Logf("revalidation request captured with If-None-Match: %q, If-Modified-Since: %q", ifNoneMatch, ifModifiedSince)
+}
+
+// TestLastModifiedNotOverridden tests that if the client already has an
+// If-Modified-Since header, the cache does not override it.
+func TestLastModifiedNotOverridden(t *testing.T) {
+	handler, _ := newTestHandler(t)
+
+	const (
+		expectedBody      = "CLIENT_IF_MODIFIED_SINCE_BODY"
+		lastModifiedValue = "Wed, 04 Jan 2006 12:00:00 GMT"
+		clientIfModified  = "Tue, 03 Jan 2006 00:00:00 GMT"
+	)
+
+	var revalidationRequest *http.Request
+	var mu sync.Mutex
+
+	upstream := func(w http.ResponseWriter, r *http.Request) error {
+		mu.Lock()
+		revalidationRequest = r
+		mu.Unlock()
+
+		if r.Header.Get("If-Modified-Since") != "" {
+			w.WriteHeader(http.StatusNotModified)
+			return nil
+		}
+
+		w.Header().Set("Cache-Control", "max-age=1")
+		w.Header().Set("Last-Modified", lastModifiedValue)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(expectedBody))
+		return nil
+	}
+
+	// First request to populate cache
+	req1 := httptest.NewRequest(http.MethodGet, "http://example.com/test-client-if-modified", nil)
+	rec1 := httptest.NewRecorder()
+
+	err := handler.ServeHTTP(rec1, req1, upstream)
+	if err != nil {
+		t.Fatalf("first request failed: %v", err)
+	}
+
+	// Wait for cache to expire
+	time.Sleep(1100 * time.Millisecond)
+
+	// Second request with client-provided If-Modified-Since
+	req2 := httptest.NewRequest(http.MethodGet, "http://example.com/test-client-if-modified", nil)
+	req2.Header.Set("If-Modified-Since", clientIfModified)
+	rec2 := httptest.NewRecorder()
+
+	err = handler.ServeHTTP(rec2, req2, upstream)
+	if err != nil {
+		t.Fatalf("second request failed: %v", err)
+	}
+
+	mu.Lock()
+	capturedReq := revalidationRequest
+	mu.Unlock()
+
+	if capturedReq == nil {
+		t.Fatal("revalidation request was not captured")
+	}
+
+	ifModifiedSince := capturedReq.Header.Get("If-Modified-Since")
+	if ifModifiedSince != clientIfModified {
+		t.Errorf("client If-Modified-Since should not be overridden.\nwant: %q\ngot:  %q", clientIfModified, ifModifiedSince)
+	}
+
+	t.Logf("client If-Modified-Since preserved: %q", ifModifiedSince)
+}

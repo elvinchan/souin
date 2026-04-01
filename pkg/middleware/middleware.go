@@ -985,6 +985,12 @@ func (s *SouinBaseHandler) ServeHTTP(rw http.ResponseWriter, rq *http.Request, n
 
 				if modeContext.Bypass_response || responseCc.MustRevalidate || responseCc.NoCachePresent || validator.NeedRevalidation {
 					req.Header["If-None-Match"] = append(req.Header["If-None-Match"], validator.ResponseETag)
+					// Add If-Modified-Since as fallback when no ETag is available (RFC 7234 Section 4.3.1)
+					if len(req.Header["If-None-Match"]) == 0 || req.Header["If-None-Match"][0] == "" {
+						if lastModified := stale.Header.Get("Last-Modified"); lastModified != "" && req.Header.Get("If-Modified-Since") == "" {
+							req.Header.Set("If-Modified-Since", lastModified)
+						}
+					}
 					err := s.Revalidate(validator, next, customWriter, req, requestCc, cachedKey, uri)
 					statusCode := customWriter.GetStatusCode()
 					if err != nil {
