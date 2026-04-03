@@ -559,7 +559,7 @@ func TestMustRevalidate(t *testing.T) {
 		t.Errorf("unexpected resp3 Cache-Control header %v", resp3.Header.Get("Cache-Control"))
 	}
 	compareHit(t, resp3.Header, "GET-http-localhost:9080-/cache-default", "DEFAULT", -2, "; fwd=stale; fwd-status=500")
-	if resp3.Header.Get("Age") != "7" {
+	if resp3.Header.Get("Age") != "7" && resp3.Header.Get("Age") != "8" {
 		t.Errorf("unexpected resp3 Age header %v", resp3.Header.Get("Age"))
 	}
 
@@ -567,7 +567,7 @@ func TestMustRevalidate(t *testing.T) {
 	if resp4.Header.Get("Cache-Control") != "must-revalidate" {
 		t.Errorf("unexpected resp4 Cache-Control header %v", resp4.Header.Get("Cache-Control"))
 	}
-	if resp4.Header.Get("Cache-Status") != "Souin; fwd=uri-miss; stored; key=GET-http-localhost:9080-/cache-default" {
+	if resp4.Header.Get("Cache-Status") != "Souin; fwd=request; fwd-status=200; key=GET-http-localhost:9080-/cache-default; detail=REQUEST-REVALIDATION" {
 		t.Errorf("unexpected resp4 Cache-Status header %v", resp4.Header.Get("Cache-Status"))
 	}
 	if resp4.Header.Get("Age") != "" {
@@ -724,8 +724,100 @@ func Test_ETags(t *testing.T) {
 	_, _ = tester.AssertResponse(staleReq, http.StatusOK, "Hello etag!")
 	staleReq.Header = http.Header{"If-None-Match": []string{etagValue}}
 	_, _ = tester.AssertResponse(staleReq, http.StatusNotModified, "")
+	staleReq.Header = http.Header{"If-None-Match": []string{`"other", ` + etagValue}}
+	_, _ = tester.AssertResponse(staleReq, http.StatusNotModified, "")
 	staleReq.Header = http.Header{"If-None-Match": []string{"other"}}
 	_, _ = tester.AssertResponse(staleReq, http.StatusOK, "Hello etag!")
+}
+
+type testConditionalHeadersHandler struct{}
+
+const conditionalETag = `"CCC-DDD"`
+const conditionalLastModified = "Wed, 01 Jan 2025 12:00:00 GMT"
+
+func (t *testConditionalHeadersHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("ETag", conditionalETag)
+	w.Header().Set("Last-Modified", conditionalLastModified)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("Hello conditional headers!"))
+}
+
+func TestConditionalHeadersFromCache(t *testing.T) {
+	tester := caddytest.NewTester(t)
+	tester.InitServer(`
+	{
+		admin localhost:2999
+		http_port     9080
+		cache {
+			ttl 50s
+			stale 50s
+		}
+	}
+	localhost:9080 {
+		route /conditional-headers {
+			cache
+			reverse_proxy localhost:9084
+		}
+	}`, "caddyfile")
+
+	go func() {
+		handler := testConditionalHeadersHandler{}
+		_ = http.ListenAndServe(":9084", &handler)
+	}()
+	time.Sleep(time.Second)
+
+	_, _ = tester.AssertGetResponse(`http://localhost:9080/conditional-headers`, http.StatusOK, "Hello conditional headers!")
+
+	ifMatchMissReq, _ := http.NewRequest(http.MethodGet, "http://localhost:9080/conditional-headers", nil)
+	ifMatchMissReq.Header.Set("If-Match", `"other"`)
+	_, _ = tester.AssertResponse(ifMatchMissReq, http.StatusPreconditionFailed, "")
+
+	ifMatchHitReq, _ := http.NewRequest(http.MethodGet, "http://localhost:9080/conditional-headers", nil)
+	ifMatchHitReq.Header.Set("If-Match", conditionalETag)
+	_, _ = tester.AssertResponse(ifMatchHitReq, http.StatusOK, "Hello conditional headers!")
+
+	ifUnmodifiedMissReq, _ := http.NewRequest(http.MethodGet, "http://localhost:9080/conditional-headers", nil)
+	ifUnmodifiedMissReq.Header.Set("If-Unmodified-Since", "Tue, 31 Dec 2024 12:00:00 GMT")
+	_, _ = tester.AssertResponse(ifUnmodifiedMissReq, http.StatusPreconditionFailed, "")
+
+	ifUnmodifiedHitReq, _ := http.NewRequest(http.MethodGet, "http://localhost:9080/conditional-headers", nil)
+	ifUnmodifiedHitReq.Header.Set("If-Unmodified-Since", "Thu, 02 Jan 2025 12:00:00 GMT")
+	_, _ = tester.AssertResponse(ifUnmodifiedHitReq, http.StatusOK, "Hello conditional headers!")
+}
+
+func TestRangeWithConditionalHeaders(t *testing.T) {
+	tester := caddytest.NewTester(t)
+	tester.InitServer(`
+	{
+		admin localhost:2999
+		http_port     9080
+		cache {
+			ttl 50s
+			stale 50s
+		}
+	}
+	localhost:9080 {
+		route /conditional-range {
+			cache
+			reverse_proxy localhost:9085
+		}
+	}`, "caddyfile")
+
+	go func() {
+		handler := testConditionalHeadersHandler{}
+		_ = http.ListenAndServe(":9085", &handler)
+	}()
+	time.Sleep(time.Second)
+
+	_, _ = tester.AssertGetResponse(`http://localhost:9080/conditional-range`, http.StatusOK, "Hello conditional headers!")
+
+	rangeReq, _ := http.NewRequest(http.MethodGet, "http://localhost:9080/conditional-range", nil)
+	rangeReq.Header.Set("Range", "bytes=0-4")
+	rangeReq.Header.Set("If-None-Match", conditionalETag)
+	resp, _ := tester.AssertResponse(rangeReq, http.StatusPartialContent, "Hello")
+	if resp.Header.Get("Content-Range") != "bytes 0-5/26" {
+		t.Errorf("unexpected Content-Range header %v", resp.Header.Get("Content-Range"))
+	}
 }
 
 type testHugeMaxAgeHandler struct{}

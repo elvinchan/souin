@@ -563,7 +563,7 @@ func (s *SouinBaseHandler) Upstream(
 	return nil
 }
 
-func (s *SouinBaseHandler) Revalidate(validator *core.Revalidator, next handlerFunc, customWriter *CustomWriter, rq *http.Request, requestCc *cacheobject.RequestCacheDirectives, cachedKey string, uri string) error {
+func (s *SouinBaseHandler) Revalidate(validator *core.Revalidator, next handlerFunc, customWriter *CustomWriter, rq *http.Request, requestCc *cacheobject.RequestCacheDirectives, cachedKey string, uri string, cachedResponseHeader http.Header) error {
 	s.Configuration.GetLogger().Debug("Revalidate the request with the upstream server")
 	prometheus.Increment(prometheus.RequestRevalidationCounter)
 
@@ -579,28 +579,52 @@ func (s *SouinBaseHandler) Revalidate(validator *core.Revalidator, next handlerF
 		}
 
 		statusCode := customWriter.GetStatusCode()
+		// Preserve the actual upstream status for the Cache-Status header.
+		upstreamStatusCode := statusCode
 		if err == nil {
-			if validator.IfUnmodifiedSincePresent && statusCode != http.StatusNotModified {
-				customWriter.handleBuffer(func(b *bytes.Buffer) {
-					b.Reset()
-				})
-				customWriter.Rw.WriteHeader(http.StatusPreconditionFailed)
-
-				return nil, errors.New("")
-			}
-
-			if validator.IfModifiedSincePresent {
-				if lastModified, err := time.Parse(time.RFC1123, customWriter.Header().Get("Last-Modified")); err == nil && validator.IfModifiedSince.Sub(lastModified) > 0 {
+			if statusCode == http.StatusNotModified && cachedResponseHeader != nil {
+				// Upstream confirmed the resource has not changed (304).
+				// Reload the cached response body from storer and re-Store
+				// with a fresh TTL based on the upstream's updated headers.
+				finalKey := cachedKey
+				if rq.Context().Value(context.Hashed).(bool) {
+					finalKey = fmt.Sprint(xxhash.Sum64String(finalKey))
+				}
+				var reloadedResponse *http.Response
+				for _, storer := range s.Storers {
+					reloadValidator := &core.Revalidator{Matched: true}
+					freshResp, staleResp := storer.GetMultiLevel(finalKey, rq, reloadValidator)
+					if freshResp != nil {
+						reloadedResponse = freshResp
+						break
+					}
+					if staleResp != nil {
+						reloadedResponse = staleResp
+						break
+					}
+				}
+				if reloadedResponse != nil {
+					// Merge selected headers from the 304 response into the cached response.
+					upstreamHeaders := customWriter.Header().Clone()
+					for _, h := range []string{"Cache-Control", "Date", "Expires", "Vary", "ETag", "Last-Modified"} {
+						if v := upstreamHeaders.Get(h); v != "" {
+							reloadedResponse.Header.Set(h, v)
+						}
+					}
+					// Replace customWriter contents with the cached body.
 					customWriter.handleBuffer(func(b *bytes.Buffer) {
 						b.Reset()
+						_, _ = io.Copy(b, reloadedResponse.Body)
 					})
-					customWriter.Rw.WriteHeader(http.StatusNotModified)
-
-					return nil, errors.New("")
+					for h, v := range reloadedResponse.Header {
+						customWriter.Header()[h] = v
+					}
+					statusCode = reloadedResponse.StatusCode
+					customWriter.WriteHeader(statusCode)
+					// Re-store with fresh TTL derived from the merged headers.
+					err = s.Store(customWriter, rq, requestCc, cachedKey, uri)
 				}
-			}
-
-			if statusCode != http.StatusNotModified {
+			} else if statusCode != http.StatusNotModified {
 				err = s.Store(customWriter, rq, requestCc, cachedKey, uri)
 			}
 		}
@@ -610,7 +634,7 @@ func (s *SouinBaseHandler) Revalidate(validator *core.Revalidator, next handlerF
 			fmt.Sprintf(
 				"%s; fwd=request; fwd-status=%d; key=%s; detail=REQUEST-REVALIDATION",
 				rq.Context().Value(context.CacheName),
-				statusCode,
+				upstreamStatusCode,
 				rfc.GetCacheKeyFromCtx(rq.Context()),
 			),
 		)
@@ -708,6 +732,35 @@ func (s *SouinBaseHandler) backfillStorers(idx int, cachedKey string, rq *http.R
 			s.Configuration.GetLogger().Errorf("Error while backfilling the storer %s: %v", currentStorer.Name(), err)
 		}
 	}
+}
+
+func applyClientConditionDecision(customWriter *CustomWriter, decision rfc.ClientConditionDecision) bool {
+	switch decision {
+	case rfc.ClientConditionNotModified:
+		customWriter.Header().Del("Content-Length")
+		customWriter.Header().Del("Content-Range")
+		customWriter.Header().Del(rfc.StoredLengthHeader)
+		customWriter.WriteHeader(http.StatusNotModified)
+		customWriter.handleBuffer(func(b *bytes.Buffer) {
+			b.Reset()
+		})
+		return true
+	case rfc.ClientConditionPreconditionFailed:
+		customWriter.Header().Del("Content-Length")
+		customWriter.Header().Del("Content-Range")
+		customWriter.Header().Del(rfc.StoredLengthHeader)
+		customWriter.WriteHeader(http.StatusPreconditionFailed)
+		customWriter.handleBuffer(func(b *bytes.Buffer) {
+			b.Reset()
+		})
+		return true
+	default:
+		return false
+	}
+}
+
+func evaluateAndApplyClientConditions(customWriter *CustomWriter, saved rfc.ClientConditionalHeaders, method string, responseHeader http.Header) bool {
+	return applyClientConditionDecision(customWriter, rfc.EvaluateClientConditions(saved, responseHeader, method))
 }
 
 func (s *SouinBaseHandler) ServeHTTP(rw http.ResponseWriter, rq *http.Request, next handlerFunc) error {
@@ -836,11 +889,7 @@ func (s *SouinBaseHandler) ServeHTTP(rw http.ResponseWriter, rq *http.Request, n
 				for h, v := range response.Header {
 					customWriter.Header()[h] = v
 				}
-				if validator.NotModified {
-					customWriter.WriteHeader(http.StatusNotModified)
-					customWriter.handleBuffer(func(b *bytes.Buffer) {
-						b.Reset()
-					})
+				if evaluateAndApplyClientConditions(customWriter, rfc.ReadClientConditions(req), req.Method, response.Header) {
 					_, _ = customWriter.Send()
 
 					return nil
@@ -856,14 +905,28 @@ func (s *SouinBaseHandler) ServeHTTP(rw http.ResponseWriter, rq *http.Request, n
 			}
 
 			if !modeContext.Bypass_request && validator.NeedRevalidation {
-				err := s.Revalidate(validator, next, customWriter, req, requestCc, cachedKey, uri)
+				// fresh cache + client conditional headers (If-Modified-Since etc.)
+				// Still revalidate with origin, but properly separate client vs cache conditions.
+				savedClientHeaders := rfc.SaveAndStripClientConditions(req, response.Header)
+				err := s.Revalidate(validator, next, customWriter, req, requestCc, cachedKey, uri, response.Header)
+				rfc.RestoreClientConditions(req, savedClientHeaders)
+				if err == nil {
+					evaluateAndApplyClientConditions(customWriter, savedClientHeaders, req.Method, customWriter.Header())
+				}
 				_, _ = customWriter.Send()
 
 				return err
 			}
 			if resCc, _ := cacheobject.ParseResponseCacheControl(rfc.HeaderAllCommaSepValuesString(response.Header, headerName)); !modeContext.Bypass_response && resCc.NoCachePresent {
 				prometheus.Increment(prometheus.NoCachedResponseCounter)
-				err := s.Revalidate(validator, next, customWriter, req, requestCc, cachedKey, uri)
+				// fresh cache + response Cache-Control: no-cache
+				// Must revalidate with origin before serving.
+				savedClientHeaders := rfc.SaveAndStripClientConditions(req, response.Header)
+				err := s.Revalidate(validator, next, customWriter, req, requestCc, cachedKey, uri, response.Header)
+				rfc.RestoreClientConditions(req, savedClientHeaders)
+				if err == nil {
+					evaluateAndApplyClientConditions(customWriter, savedClientHeaders, req.Method, customWriter.Header())
+				}
 				_, _ = customWriter.Send()
 
 				return err
@@ -872,6 +935,10 @@ func (s *SouinBaseHandler) ServeHTTP(rw http.ResponseWriter, rq *http.Request, n
 			if !modeContext.Strict || rfc.ValidateMaxAgeCachedResponse(requestCc, response) != nil {
 				for h, v := range response.Header {
 					customWriter.Header()[h] = v
+				}
+				if evaluateAndApplyClientConditions(customWriter, rfc.ReadClientConditions(req), req.Method, response.Header) {
+					_, err := customWriter.Send()
+					return err
 				}
 				customWriter.WriteHeader(response.StatusCode)
 				s.Configuration.GetLogger().Debugf("Serve from cache %+v", req)
@@ -895,16 +962,25 @@ func (s *SouinBaseHandler) ServeHTTP(rw http.ResponseWriter, rq *http.Request, n
 					for h, v := range response.Header {
 						customWriter.Header()[h] = v
 					}
-					customWriter.WriteHeader(response.StatusCode)
 					rfc.HitStaleCache(&response.Header)
-					customWriter.handleBuffer(func(b *bytes.Buffer) {
-						_, _ = io.Copy(b, response.Body)
-					})
+					appliedClientCondition := evaluateAndApplyClientConditions(customWriter, rfc.ReadClientConditions(req), req.Method, response.Header)
+					if !appliedClientCondition {
+						customWriter.WriteHeader(response.StatusCode)
+						customWriter.handleBuffer(func(b *bytes.Buffer) {
+							_, _ = io.Copy(b, response.Body)
+						})
+					}
 					_, err := customWriter.Send()
 					customWriter = NewCustomWriter(req, rw, bufPool)
-					go func(v *core.Revalidator, goCw *CustomWriter, goRq *http.Request, goNext func(http.ResponseWriter, *http.Request) error, goCc *cacheobject.RequestCacheDirectives, goCk string, goUri string) {
-						_ = s.Revalidate(v, goNext, goCw, goRq, goCc, goCk, goUri)
-					}(validator, customWriter, req, next, requestCc, cachedKey, uri)
+					// stale + stale-while-revalidate (background async revalidation)
+					// Extract cache validators before launching goroutine to avoid race conditions.
+					cachedHeader := response.Header.Clone()
+					go func(v *core.Revalidator, goCw *CustomWriter, goRq *http.Request, goNext func(http.ResponseWriter, *http.Request) error, goCc *cacheobject.RequestCacheDirectives, goCk string, goUri string, goHeader http.Header) {
+						// Strip client conditions and inject cache validators for upstream.
+						// No client condition evaluation needed — the client already received the stale response.
+						_ = rfc.SaveAndStripClientConditions(goRq, goHeader)
+						_ = s.Revalidate(v, goNext, goCw, goRq, goCc, goCk, goUri, goHeader)
+					}(validator, customWriter, req, next, requestCc, cachedKey, uri, cachedHeader)
 					buf := s.bufPool.Get().(*bytes.Buffer)
 					buf.Reset()
 					defer s.bufPool.Put(buf)
@@ -913,8 +989,11 @@ func (s *SouinBaseHandler) ServeHTTP(rw http.ResponseWriter, rq *http.Request, n
 				}
 
 				if modeContext.Bypass_response || responseCc.MustRevalidate || responseCc.NoCachePresent || validator.NeedRevalidation {
-					req.Header["If-None-Match"] = append(req.Header["If-None-Match"], validator.ResponseETag)
-					err := s.Revalidate(validator, next, customWriter, req, requestCc, cachedKey, uri)
+					// stale + must-revalidate / no-cache / client NeedRevalidation
+					// Save client conditions and inject cache validators for upstream.
+					savedClientHeaders := rfc.SaveAndStripClientConditions(req, response.Header)
+					err := s.Revalidate(validator, next, customWriter, req, requestCc, cachedKey, uri, response.Header)
+					rfc.RestoreClientConditions(req, savedClientHeaders)
 					statusCode := customWriter.GetStatusCode()
 					if err != nil {
 						if responseCc.StaleIfError > -1 || requestCc.StaleIfError > 0 {
@@ -922,11 +1001,13 @@ func (s *SouinBaseHandler) ServeHTTP(rw http.ResponseWriter, rq *http.Request, n
 							rfc.HitStaleCache(&response.Header)
 							response.Header.Set("Cache-Status", response.Header.Get("Cache-Status")+code)
 							maps.Copy(customWriter.Header(), response.Header)
-							customWriter.WriteHeader(response.StatusCode)
-							customWriter.handleBuffer(func(b *bytes.Buffer) {
-								b.Reset()
-								_, _ = io.Copy(b, response.Body)
-							})
+							if !evaluateAndApplyClientConditions(customWriter, rfc.ReadClientConditions(req), req.Method, response.Header) {
+								customWriter.WriteHeader(response.StatusCode)
+								customWriter.handleBuffer(func(b *bytes.Buffer) {
+									b.Reset()
+									_, _ = io.Copy(b, response.Body)
+								})
+							}
 							_, err := customWriter.Send()
 
 							return err
@@ -940,29 +1021,9 @@ func (s *SouinBaseHandler) ServeHTTP(rw http.ResponseWriter, rq *http.Request, n
 						return err
 					}
 
-					if statusCode == http.StatusNotModified {
-						if !validator.Matched {
-							rfc.SetCacheStatusHeader(response, storerName)
-							customWriter.WriteHeader(response.StatusCode)
-							maps.Copy(customWriter.Header(), response.Header)
-							customWriter.handleBuffer(func(b *bytes.Buffer) {
-								_, _ = io.Copy(b, response.Body)
-							})
-							_, _ = customWriter.Send()
-
-							return err
-						}
-					}
-
-					if statusCode != http.StatusNotModified && validator.Matched {
-						customWriter.WriteHeader(http.StatusNotModified)
-						customWriter.handleBuffer(func(b *bytes.Buffer) {
-							b.Reset()
-						})
-						_, _ = customWriter.Send()
-
-						return err
-					}
+					// Revalidate handled the 304/200 with the origin.
+					// Now evaluate the client's original conditions against the final response.
+					evaluateAndApplyClientConditions(customWriter, savedClientHeaders, req.Method, customWriter.Header())
 
 					_, _ = customWriter.Send()
 
@@ -970,9 +1031,13 @@ func (s *SouinBaseHandler) ServeHTTP(rw http.ResponseWriter, rq *http.Request, n
 				}
 
 				if !modeContext.Strict || rfc.ValidateMaxAgeCachedStaleResponse(requestCc, responseCc, response, int(addTime.Seconds())) != nil {
-					customWriter.WriteHeader(response.StatusCode)
 					rfc.HitStaleCache(&response.Header)
 					maps.Copy(customWriter.Header(), response.Header)
+					if evaluateAndApplyClientConditions(customWriter, rfc.ReadClientConditions(req), req.Method, response.Header) {
+						_, err := customWriter.Send()
+						return err
+					}
+					customWriter.WriteHeader(response.StatusCode)
 					customWriter.handleBuffer(func(b *bytes.Buffer) {
 						_, _ = io.Copy(b, response.Body)
 					})
@@ -986,9 +1051,13 @@ func (s *SouinBaseHandler) ServeHTTP(rw http.ResponseWriter, rq *http.Request, n
 
 			if !modeContext.Strict {
 				rfc.SetCacheStatusHeader(response, storerName)
-				customWriter.WriteHeader(response.StatusCode)
 				rfc.HitStaleCache(&response.Header)
 				maps.Copy(customWriter.Header(), response.Header)
+				if evaluateAndApplyClientConditions(customWriter, rfc.ReadClientConditions(req), req.Method, response.Header) {
+					_, err := customWriter.Send()
+					return err
+				}
+				customWriter.WriteHeader(response.StatusCode)
 				customWriter.handleBuffer(func(b *bytes.Buffer) {
 					_, _ = io.Copy(b, response.Body)
 				})
@@ -1007,24 +1076,55 @@ func (s *SouinBaseHandler) ServeHTTP(rw http.ResponseWriter, rq *http.Request, n
 				responseCc, _ := cacheobject.ParseResponseCacheControl(rfc.HeaderAllCommaSepValuesString(response.Header, "Cache-Control"))
 
 				if responseCc.StaleIfError > -1 || requestCc.StaleIfError > 0 {
-					err := s.Revalidate(validator, next, customWriter, req, requestCc, cachedKey, uri)
+					// stale + stale-if-error
+					// Revalidate with origin; fall back to stale on error.
+					savedClientHeaders := rfc.SaveAndStripClientConditions(req, response.Header)
+					err := s.Revalidate(validator, next, customWriter, req, requestCc, cachedKey, uri, response.Header)
+					rfc.RestoreClientConditions(req, savedClientHeaders)
 					statusCode := customWriter.GetStatusCode()
 					if err != nil {
 						code := fmt.Sprintf("; fwd-status=%d", statusCode)
 						rfc.HitStaleCache(&response.Header)
 						response.Header.Set("Cache-Status", response.Header.Get("Cache-Status")+code)
 						maps.Copy(customWriter.Header(), response.Header)
-						customWriter.WriteHeader(response.StatusCode)
-						customWriter.handleBuffer(func(b *bytes.Buffer) {
-							b.Reset()
-							_, _ = io.Copy(b, response.Body)
-						})
+						if !evaluateAndApplyClientConditions(customWriter, rfc.ReadClientConditions(req), req.Method, response.Header) {
+							customWriter.WriteHeader(response.StatusCode)
+							customWriter.handleBuffer(func(b *bytes.Buffer) {
+								b.Reset()
+								_, _ = io.Copy(b, response.Body)
+							})
+						}
 						_, err := customWriter.Send()
 
 						return err
 					}
+					// Revalidation succeeded — evaluate client conditions.
+					evaluateAndApplyClientConditions(customWriter, savedClientHeaders, req.Method, customWriter.Header())
+					_, err = customWriter.Send()
+					return err
 				}
-
+			} else {
+				// Default revalidation logic: when client has no cache directives (no max-stale, no stale-if-error)
+				// and requestCc.MaxStale < 0 (meaning no max-stale specified).
+				// This implements behavior similar to Nginx proxy_cache_revalidate on.
+				// Attempt to revalidate with the origin using cached validators (Last-Modified / ETag).
+				// If upstream returns 304, use the cached response; if 200, use the new response.
+				// If revalidation fails, do not return stale response - let the request proceed to upstream.
+				if !requestCc.OnlyIfCached && requestCc.MaxStale < 0 && !requestCc.MaxStaleSet {
+					savedClientHeaders := rfc.SaveAndStripClientConditions(req, response.Header)
+					err := s.Revalidate(validator, next, customWriter, req, requestCc, cachedKey, uri, response.Header)
+					rfc.RestoreClientConditions(req, savedClientHeaders)
+					if err == nil {
+						if evaluateAndApplyClientConditions(customWriter, savedClientHeaders, req.Method, customWriter.Header()) {
+							_, _ = customWriter.Send()
+							return nil
+						}
+						// Revalidation succeeded with 200 response - send it
+						_, _ = customWriter.Send()
+						return nil
+					}
+					// Revalidation failed - do not return stale, let request fall through to upstream
+				}
 			}
 		}
 	}
